@@ -131,12 +131,16 @@ def _header_key(name: object) -> str:
     return re.sub(r"[\s\-_.()\[\]/]", "", str(name)).lower()
 
 
-def _word_matches(word: str, key: str) -> bool:
-    if word.startswith("="):  # 낱말 전체 일치
+def _header_tokens(name: object) -> set[str]:
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(name))
+    return {t.lower() for t in re.findall(r"[A-Za-z]+|[^\x00-\x7f]+|\d+", spaced)}
+
+
+def _word_matches(word: str, key: str, tokens: set[str]) -> bool:
+    if word.startswith("="):  # 머리글 전체 일치
         return key == word[1:]
-    if word.startswith("$"):  # 전체 일치이거나, 영문자가 아닌 글자 뒤에서 끝나는 경우 ("서버ip" 는 맞고 "zip" 은 아님)
-        w = word[1:]
-        return key == w or (key.endswith(w) and not key[-len(w) - 1].isascii())
+    if word.startswith("$"):  # 낱말 단위 일치 ("서버 IP", "client_ip" 는 맞고 "zip" 은 아님)
+        return word[1:] in tokens
     return _header_key(word) in key
 
 
@@ -144,10 +148,11 @@ def classify_header(name: object, cfg: Config) -> str | None:
     key = _header_key(name)
     if not key:
         return None
+    tokens = _header_tokens(name)
     for rule in cfg.rules:
         if any(_header_key(h) and _header_key(h) in key for h in rule.headers):
             return rule.name
     for kind, words in cfg.header_rules.items():
-        if any(_word_matches(w, key) for w in words):
+        if any(_word_matches(w, key, tokens) for w in words):
             return kind
     return None

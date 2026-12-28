@@ -16,7 +16,7 @@ DEFAULT_HEADER_RULES = {
     Kind.MAC: ["=mac", "macaddr", "mac주소"],
     Kind.HOST: ["host", "호스트", "서버명", "도메인", "domain", "=url", "fqdn"],
     Kind.ADDR: ["주소", "address", "=addr", "거주지"],
-    Kind.NAME: ["이름", "성명", "성함", "담당자", "고객명", "사용자명", "직원명", "대표자", "name"],
+    Kind.NAME: ["이름", "성명", "성함", "담당자", "고객명", "사용자명", "직원명", "대표자", "사용자", "name", "=user"],
 }
 DEFAULT_PASSTHROUGH = {".py", ".sql", ".sh", ".md", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".js", ".ts",
                        ".html", ".css", ".ipynb", ".r", ".java", ".kt", ".go"}

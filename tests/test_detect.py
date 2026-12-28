@@ -66,6 +66,7 @@ def test_custom_rule_pattern_wins():
     ("주소", Kind.ADDR), ("휴대폰번호", Kind.PHONE), ("연락처", Kind.PHONE), ("E-mail", Kind.EMAIL),
     ("이메일 주소", Kind.EMAIL), ("서버 IP", Kind.IP), ("IP주소", Kind.IP), ("hostname", Kind.HOST),
     ("서버명", Kind.HOST), ("MAC 주소", Kind.MAC), ("주민등록번호", Kind.RRN),
+    ("client_ip", Kind.IP), ("srcIp", Kind.IP), ("user", Kind.NAME), ("user_id", None),
     ("금액", None), ("상태", None), ("사번", None), ("zip", None), ("description", None), ("hotel", None),
 ])
 def test_classify_header(name, kind):
