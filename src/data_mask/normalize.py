@@ -21,6 +21,8 @@ def common(raw: object) -> str:
 
 def _phone(text: str) -> str:
     digits = re.sub(r"\D", "", text)
+    if len(digits) < 7 or re.search(r"[A-Za-z@\u3131-\uD7A3]", text):
+        return text  # 전화번호 꼴이 아니면(전화 컬럼에 든 이메일 등) 글자 그대로 구분한다
     if digits.startswith("82") and len(digits) >= 11:
         digits = "0" + digits[2:].lstrip("0")
     elif len(digits) in (9, 10) and not digits.startswith("0"):
@@ -46,9 +48,12 @@ def normalize(kind: str, raw: object) -> str:
     if kind == Kind.ADDR:
         return re.sub(r"\s+", " ", text)
     if kind == Kind.RRN:
-        return re.sub(r"\D", "", text)
+        digits = re.sub(r"\D", "", text)
+        return digits if len(digits) == 13 else text
     if kind == Kind.MAC:
         hexes = re.sub(r"[^0-9a-fA-F]", "", text).lower()
+        if len(hexes) != 12:
+            return text
         return ":".join(hexes[i:i + 2] for i in range(0, len(hexes), 2))
     if kind == Kind.HOST:
         return text.lower().rstrip(".")

@@ -16,6 +16,8 @@ DELIMITED = {".csv", ".tsv"}
 TEXT = {".log", ".txt", ".json"}
 TABULAR = EXCEL | DELIMITED
 SUPPORTED = TABULAR | TEXT
+# 마스킹 대상은 아니지만 모델이 표식을 넣어 만든 결과물일 수 있는 글 형식
+RESULT_TEXT = {".md", ".html", ".htm", ".xml", ".yaml", ".yml"}
 
 
 def _suffix(path: Path) -> str:
@@ -63,7 +65,7 @@ def unmask_file(src: Path, dst: Path, vault: Vault) -> UnmaskReport:
         return unmask_xlsx(src, dst, vault)
     if suffix in DELIMITED:
         return unmask_csv(src, dst, vault)
-    if suffix in TEXT:
+    if suffix in TEXT | RESULT_TEXT:
         text, encoding = _decode(Path(src).read_bytes())
         text, restored, unknown = unmask_text(text, vault)
         Path(dst).write_bytes(text.encode(encoding))

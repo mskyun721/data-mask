@@ -1,12 +1,13 @@
 """작업(세션) 단위 폴더: 대응표, 마스킹 사본, 작업 공간, 경로 등록부."""
 import datetime
+import json
 import os
 import re
 import shutil
 from pathlib import Path
 
 from .config import Config, Layout, approved_layout, home
-from .files import SUPPORTED, layout_signature, mask_file
+from .files import RESULT_TEXT, SUPPORTED, layout_signature, mask_file
 from .tabular import MaskReport
 from .vault import Vault, open_db
 
@@ -41,6 +42,7 @@ class Job:
         self.db = open_db(root / "vault.db")
         self.db.executescript(_SCHEMA)
         self.vault = Vault(root / "vault.db", self.db)
+        self.vault.offset = int(self.get_meta("offset") or 0)
 
     @classmethod
     def open(cls, job_id: str, now: datetime.datetime | None = None) -> "Job":
@@ -52,6 +54,9 @@ class Job:
         job = cls(job_id, root)
         if job.get_meta("created") is None:
             job.set_meta("created", (now or datetime.datetime.now()).isoformat())
+            offset = _generations().get(job_id, 0) * 100_000
+            job.set_meta("offset", str(offset))
+            job.vault.offset = offset
         return job
 
     @classmethod
@@ -65,7 +70,16 @@ class Job:
 
     @property
     def created(self) -> datetime.datetime:
-        return datetime.datetime.fromisoformat(self.get_meta("created"))
+        value = self.get_meta("created")
+        return datetime.datetime.fromisoformat(value) if value else datetime.datetime.now()
+
+    @property
+    def last_used(self) -> datetime.datetime:
+        value = self.get_meta("last_used")
+        return datetime.datetime.fromisoformat(value) if value else self.created
+
+    def touch(self, now: datetime.datetime | None = None) -> None:
+        self.set_meta("last_used", (now or datetime.datetime.now()).isoformat())
 
     def close(self) -> None:
         self.db.commit()
@@ -133,7 +147,7 @@ class Job:
         """작업 공간의 결과 파일 중 아직 복원하지 않았거나 복원 뒤 다시 바뀐 것."""
         done = dict(self.db.execute("SELECT path, mtime FROM unmasked"))
         return [p for p in sorted(self.work_dir.rglob("*"))
-                if p.is_file() and p.suffix.lower() in SUPPORTED and not p.name.startswith("paste-")
+                if p.is_file() and not p.name.startswith("paste-") and _is_result(p)
                 and done.get(str(p)) != p.stat().st_mtime_ns]
 
     def mark_unmasked(self, src: Path) -> None:
@@ -146,9 +160,35 @@ class Job:
             self.db.close()
         finally:
             shutil.rmtree(self.root, ignore_errors=True)
+            generations = _generations()
+            generations[self.id] = generations.get(self.id, 0) + 1
+            path = home() / "generations.json"
+            path.write_text(json.dumps(dict(list(generations.items())[-500:])))
+            os.chmod(path, 0o600)
             marker = home() / "active"
             if marker.is_file() and marker.read_text().strip() == self.id:
                 marker.unlink()
+
+
+def _generations() -> dict[str, int]:
+    """작업 이름별 삭제 횟수. 다시 만든 작업의 표식 번호가 예전 것과 겹치지 않게 하는 데 쓴다."""
+    path = home() / "generations.json"
+    try:
+        return dict(json.loads(path.read_text())) if path.is_file() else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _is_result(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    if suffix in SUPPORTED:
+        return True
+    if suffix in RESULT_TEXT:
+        try:
+            return b"MASK_" in path.read_bytes()
+        except OSError:
+            return False
+    return False
 
 
 def set_active(job_id: str) -> None:
@@ -174,10 +214,10 @@ def job_for_file(path: Path) -> Job | None:
 
 
 def sweep(now: datetime.datetime, max_age_hours: int = 24, keep: str | None = None) -> list[str]:
-    """만든 지 오래된 작업은 복원 대기 파일이 있어도 지운다."""
+    """마지막으로 쓴 지 오래된 작업은 복원 대기 파일이 있어도 지운다."""
     removed = []
     for job in Job.all():
-        if job.id != keep and now - job.created > datetime.timedelta(hours=max_age_hours):
+        if job.id != keep and now - job.last_used > datetime.timedelta(hours=max_age_hours):
             job.delete()
             removed.append(job.id)
         else:

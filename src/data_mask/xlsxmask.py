@@ -6,7 +6,7 @@
 from pathlib import Path
 
 from openpyxl import load_workbook
-from openpyxl.cell.cell import MergedCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, MergedCell
 from openpyxl.formatting.formatting import ConditionalFormattingList
 from openpyxl.packaging.core import DocumentProperties
 from openpyxl.worksheet.datavalidation import DataValidationList
@@ -219,7 +219,8 @@ def unmask_xlsx(src: Path, dst: Path, vault: Vault) -> UnmaskReport:
                 if isinstance(cell, MergedCell):
                     continue
                 if isinstance(cell.value, str) and "MASK_" in cell.value:
-                    cell.value = unmask_cell(cell.value, vault, report)
+                    value = unmask_cell(cell.value, vault, report)
+                    cell.value = ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value
                 if cell.comment is not None:
                     cell.comment.text = restore_text(cell.comment.text)
                 if cell.hyperlink is not None:

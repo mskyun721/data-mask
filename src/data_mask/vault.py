@@ -31,7 +31,7 @@ def open_db(path: Path) -> sqlite3.Connection:
     if not path.exists():
         os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
     os.chmod(path, 0o600)
-    return sqlite3.connect(path)
+    return sqlite3.connect(path, timeout=30)
 
 
 class Vault:
@@ -40,6 +40,7 @@ class Vault:
         self.db = db or open_db(self.path)
         self.db.executescript(_SCHEMA)
         self._cache: dict[tuple[str, str], str] = {}
+        self.offset = 0  # 같은 이름의 작업을 다시 만들 때 예전 표식 번호와 겹치지 않게 하는 시작 번호
 
     def __enter__(self):
         return self
@@ -68,7 +69,7 @@ class Vault:
                 token = row[0]
             else:
                 count = self.db.execute("SELECT COUNT(*) FROM entries WHERE kind=?", (kind,)).fetchone()[0]
-                token = make_token(kind, count + 1)
+                token = make_token(kind, self.offset + count + 1)
                 raw_type = "int" if isinstance(raw, int) and not isinstance(raw, bool) else \
                     "float" if isinstance(raw, float) else "str"
                 self.db.execute("INSERT INTO entries VALUES (?,?,?,?,?)", (kind, norm, token, text, raw_type))

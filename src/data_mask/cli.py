@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 
 from . import clipboard
-from .config import Layout, Rule, load_config, load_terms, save_config, save_terms
-from .files import SUPPORTED, unmask_file
+from .config import Layout, Rule, approve_layout, load_config, load_terms, save_config, save_terms
+from .files import SUPPORTED, TABULAR, layout_signature, unmask_file
 from .jobs import Job, _abs, active_job, job_for_file, mask_into_job, set_active
 from .kinds import BUILTIN, is_valid_kind
 from .tabular import MaskReport, UnmaskReport
@@ -89,6 +89,8 @@ def _cmd_mask(args) -> int:
             status = FAIL
             continue
         try:
+            if layout is not None and src.suffix.lower() in TABULAR:
+                approve_layout(layout_signature(src), layout)  # 다음 마스킹과 자동 흐름에서도 같은 규칙을 쓴다
             print("\n".join(format_report(mask_into_job(job, src, cfg, layout))))
         except (UnsupportedFile, ValueError) as error:
             print(f"실패: {error}", file=sys.stderr)
@@ -109,7 +111,7 @@ def _cmd_unmask(args) -> int:
         except clipboard.ClipboardUnavailable:
             print("클립보드를 쓸 수 없는 환경입니다.", file=sys.stderr)
             return FAIL
-        print(f"클립보드 복원 {restored}건, 모르는 표식 {unknown}건")
+        print(f"클립보드 복원 {restored}건, 모르는 표식 {unknown}건 (작업 {job.id})")
         return WARN if unknown else OK
     if not args.file:
         print("복원할 파일을 지정하거나 --clipboard 를 쓰십시오.", file=sys.stderr)
@@ -127,7 +129,7 @@ def _cmd_unmask(args) -> int:
     except (UnsupportedFile, ValueError) as error:
         print(f"실패: {error}", file=sys.stderr)
         return FAIL
-    print(f"복원 {result.restored}건 → {result.dst}")
+    print(f"복원 {result.restored}건 → {result.dst} (작업 {job.id})")
     if result.unknown or result.remaining:
         print(f"경고: 대응표에 없는 표식 {result.unknown}건, 남은 표식 {result.remaining}건")
         return WARN
@@ -334,7 +336,11 @@ def _cmd_install(args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception as error:  # 예외 내용에 실제 값이 섞일 수 있어 종류만 알린다
+        print(f"실패: 내부 오류({type(error).__name__})", file=sys.stderr)
+        return FAIL
 
 
 if __name__ == "__main__":

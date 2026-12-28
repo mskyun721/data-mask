@@ -45,8 +45,9 @@ def _is_target(path: Path) -> bool:
 
 def _judgments(path: Path, cfg: Config) -> list[str]:
     lines = [path.name]
-    for sheet, headers in headers_of(path).items():
-        columns = describe(headers, resolve_columns(headers, cfg, None))
+    layout = approved_layout(layout_signature(path))
+    for sheet, headers in headers_of(path, layout.header_row if layout else None).items():
+        columns = describe(headers, resolve_columns(headers, cfg, layout))
         lines.append(f"  [{sheet}] " + ", ".join(f"{name} → {kind}" for name, kind in columns))
     return lines
 
@@ -95,6 +96,7 @@ def on_prompt(event: dict, cfg: Config) -> dict:
     prompt = event.get("prompt") or ""
     cwd = Path(event.get("cwd") or ".")
     job = Job.open(event.get("session_id") or "default")
+    job.touch()
     set_active(job.id)
     sweep(datetime.datetime.now(), keep=job.id)
 
@@ -122,7 +124,8 @@ def on_prompt(event: dict, cfg: Config) -> dict:
             for path in pending.values():
                 lines += _judgments(path, cfg)
             lines += ["맞으면 같은 요청을 그대로 다시 제출하십시오.",
-                      "'유지' 컬럼도 가리려면: data-mask rule add <종류> --header <머리글>"]
+                      "'유지' 컬럼도 가리려면: data-mask rule add <종류> --header <머리글>",
+                      "이 양식만 따로 정하려면: data-mask mask <파일> --mask-col 머리글=종류 --keep-col 머리글 --header-row N"]
             return _block_prompt("\n".join(lines))
 
     notes: list[str] = []
@@ -163,8 +166,11 @@ def on_prompt(event: dict, cfg: Config) -> dict:
 READ_FIELDS = {"Read": "file_path", "Grep": "path", "Glob": "path"}
 WRITE_FIELDS = {"Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
 CONTENT_FIELDS = {"Write": "content", "Edit": "new_string", "NotebookEdit": "new_source"}
+SCRIPT_SUFFIXES = {".py", ".sh", ".ipynb", ".r", ".js", ".ts"}
+DOCUMENT_FORMATS = {".xls", ".xlsb", ".ods", ".doc", ".docx", ".ppt", ".pptx", ".pdf", ".hwp", ".hwpx", ".rtf",
+                    ".db", ".sqlite", ".sqlite3", ".parquet", ".zip", ".7z", ".msg", ".eml"}
 LIST_COMMANDS = {"ls", "find", "tree", "du", "stat", "cd", "mkdir", "pwd", "file", "wc"}
-_LISTING_CALL = re.compile(r"\b(glob|rglob|listdir|scandir|iterdir|walk)\s*\(")
+_LISTING_CALL = re.compile(r"\b(?:glob|rglob|listdir|scandir|iterdir|walk)\s*\(\s*(?:[rRbB]?(['\"])(.*?)\1)?")
 _SEGMENTS = re.compile(r"&&|\|\||[;|\n]")
 
 
@@ -224,7 +230,7 @@ def _classify(path: Path, job: Job, cfg: Config, write: bool):
                             "가릴 컬럼을 확인해야 합니다.")
         mask_into_job(job, path, cfg)
         return "rewrite", job.masked_for(path)
-    if _in_work_tree(path, cfg) and suffix not in cfg.passthrough_exts:
+    if suffix in DOCUMENT_FORMATS or (_in_work_tree(path, cfg) and suffix not in cfg.passthrough_exts):
         return "deny", f"{path.name}: 마스킹을 지원하지 않는 형식이라 열 수 없습니다."
     return "allow", None
 
@@ -245,10 +251,40 @@ def _home_reference_denied(command: str, job: Job) -> bool:
     return False
 
 
+def _listing_denied(text: str, cwds: list[Path], job: Job, cfg: Config) -> bool:
+    """코드 속 폴더 목록 함수(glob, listdir 등)는 대상이 이 작업의 사본·작업 공간으로 적혀 있을 때만 허용한다."""
+    for match in _LISTING_CALL.finditer(text):
+        literal = match.group(2)
+        if literal is None or "{" in literal:
+            return True  # 변수나 조합된 경로는 어디를 읽는지 알 수 없다
+        for cwd in cwds:
+            target = _abs(literal, cwd)
+            base = Path(os.path.abspath(home()))
+            if _in_job_dirs(target, job):
+                continue
+            if _in_work_tree(target, cfg) or target.is_relative_to(base) or any(
+                    _real(folder).is_relative_to(_real(target.parent)) for folder in cfg.work_dirs):
+                return True
+    return False
+
+
+def _command_cwds(command: str, cwd: Path) -> list[Path]:
+    """명령 안의 cd 를 따라가며 상대 경로의 기준이 될 수 있는 폴더를 모은다."""
+    cwds, current = [Path(cwd)], Path(cwd)
+    for segment in _SEGMENTS.split(command):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            words = segment.split()
+        if len(words) >= 2 and words[0] == "cd":
+            current = _abs(words[1], current)
+            if current not in cwds:
+                cwds.append(current)
+    return cwds
+
+
 def _folder_level_denied(command: str, cwd: Path, job: Job, cfg: Config) -> bool:
-    """작업 폴더를 통째로(폴더 경로, 와일드카드, 목록 함수) 읽는 명령이면 True. 이름 나열은 허용한다."""
-    if _LISTING_CALL.search(command) and str(job.masked_dir) not in command and str(job.work_dir) not in command:
-        return True
+    """작업 폴더를 통째로(폴더 경로, 와일드카드) 읽는 명령이면 True. 이름 나열은 허용한다."""
     for segment in _SEGMENTS.split(command):
         try:
             words = shlex.split(segment)
@@ -281,23 +317,26 @@ def _bash(command: str, tool_input: dict, cwd: Path, job: Job, cfg: Config) -> d
         return _deny("등록 낱말 목록은 사용자가 터미널에서 직접 확인합니다.")
     if _home_reference_denied(command, job):
         return _deny("data-mask 내부 폴더는 이 작업의 사본·작업 공간 외에는 접근할 수 없습니다.")
-    base = Path(os.path.abspath(home()))
+    cwds = _command_cwds(command, cwd)
     mapping: dict[Path, Path] = {}
-    for path, _, _ in extract_paths(command, cwd, bare=True):
-        if path.is_relative_to(base):
-            continue
-        verdict, value = _classify(path, job, cfg, write=False)
-        if verdict == "deny":
-            return _deny(value)
-        if verdict == "rewrite":
-            mapping[path] = value
-    if _folder_level_denied(command, cwd, job, cfg):
+    for base_dir in cwds:
+        for path, _, _ in extract_paths(command, base_dir, bare=True):
+            verdict, value = _classify(path, job, cfg, write=False)
+            if verdict == "deny":
+                return _deny(value)
+            if verdict == "rewrite":
+                mapping[path] = value
+    if _listing_denied(command, cwds, job, cfg):
+        return _deny(f"폴더 목록 함수는 사본 폴더를 직접 적어야 합니다. 예: glob('{job.masked_dir}/*.csv')")
+    if any(_folder_level_denied(command, base_dir, job, cfg) for base_dir in cwds):
         return _deny("작업 폴더를 통째로 읽는 명령은 쓸 수 없습니다. `ls` 로 이름을 확인한 뒤 파일을 하나씩 지정하거나 "
                      f"사본 폴더 {job.masked_dir} 를 대상으로 하십시오.")
     if not mapping:
         return {}
     updated = dict(tool_input)
-    updated["command"] = rewrite_command(command, mapping, cwd)
+    for base_dir in cwds:
+        command = rewrite_command(command, mapping, base_dir)
+    updated["command"] = command
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}
 
 
@@ -308,6 +347,7 @@ def on_pre_tool(event: dict, cfg: Config) -> dict:
     if tool != "Bash" and tool not in READ_FIELDS and tool not in WRITE_FIELDS:
         return {}
     job = Job.open(event.get("session_id") or "default")
+    job.touch()
     if tool == "Bash":
         command = tool_input.get("command")
         return _bash(command, tool_input, cwd, job, cfg) if isinstance(command, str) else {}
@@ -328,8 +368,18 @@ def on_pre_tool(event: dict, cfg: Config) -> dict:
         if verdict == "rewrite":
             updated[field] = str(result)
     content_field = CONTENT_FIELDS.get(tool)
-    if content_field and isinstance(tool_input.get(content_field), str) and job.originals():
-        updated[content_field] = rewrite_command(tool_input[content_field], job.mapping(), cwd)
+    content = tool_input.get(content_field) if content_field else None
+    if isinstance(content, str):
+        if isinstance(value, str) and Path(value).suffix.lower() in SCRIPT_SUFFIXES:
+            # 스크립트 본문이 가리키는 데이터 파일도 Bash 명령과 같은 기준으로 본다
+            for path, _, _ in extract_paths(content, cwd):
+                verdict, result = _classify(path, job, cfg, write=False)
+                if verdict == "deny":
+                    return _deny(result)
+            if _listing_denied(content, [cwd], job, cfg):
+                return _deny(f"폴더 목록 함수는 사본 폴더를 직접 적어야 합니다. 예: glob('{job.masked_dir}/*.csv')")
+        if job.originals():
+            updated[content_field] = rewrite_command(content, job.mapping(), cwd)
     if updated == tool_input:
         return {}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}

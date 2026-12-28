@@ -22,6 +22,23 @@ def _is_ours(entry: object) -> bool:
         isinstance(h, dict) and str(h.get("command", "")).endswith(HOOK_NAME) for h in entry.get("hooks", []))
 
 
+def _without_ours(entries: list) -> list:
+    """우리 hook 만 뺀다. 같은 항목에 다른 hook 이 함께 있으면 그 hook 은 남긴다."""
+    kept = []
+    for entry in entries:
+        if not _is_ours(entry):
+            kept.append(entry)
+            continue
+        others = [h for h in entry.get("hooks", [])
+                  if not (isinstance(h, dict) and str(h.get("command", "")).endswith(HOOK_NAME))]
+        if others:
+            rest = {k: v for k, v in entry.items() if k != "hooks"}
+            if rest.get("matcher") == MATCHER:
+                del rest["matcher"]
+            kept.append({**rest, "hooks": others})
+    return kept
+
+
 def _entry(event: str) -> dict:
     entry = {"hooks": [{"type": "command", "command": _command(), "timeout": TIMEOUTS[event]}]}
     return {"matcher": MATCHER, **entry} if event == "PreToolUse" else entry
@@ -43,7 +60,7 @@ def _desired(data: dict) -> dict:
     result = json.loads(json.dumps(data))
     hooks = result.setdefault("hooks", {})
     for event in TIMEOUTS:
-        hooks[event] = [e for e in hooks.get(event, []) if not _is_ours(e)] + [_entry(event)]
+        hooks[event] = _without_ours(hooks.get(event, [])) + [_entry(event)]
     return result
 
 
@@ -80,7 +97,7 @@ def apply_uninstall(settings_path: Path, skills_dir: Path) -> None:
     data = _load(settings_path)
     hooks = data.get("hooks", {})
     for event in list(hooks):
-        hooks[event] = [e for e in hooks[event] if not _is_ours(e)]
+        hooks[event] = _without_ours(hooks[event])
         if not hooks[event]:
             del hooks[event]
     if "hooks" in data and not hooks:
