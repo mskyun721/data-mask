@@ -5,8 +5,9 @@ import re
 import shutil
 from pathlib import Path
 
-from .config import home
-from .files import SUPPORTED
+from .config import Config, Layout, approved_layout, home
+from .files import SUPPORTED, layout_signature, mask_file
+from .tabular import MaskReport
 from .vault import Vault, open_db
 
 _SCHEMA = """
@@ -181,3 +182,16 @@ def sweep(now: datetime.datetime, max_age_hours: int = 24) -> list[str]:
         else:
             job.close()
     return removed
+
+
+def mask_into_job(job: Job, src: Path, cfg: Config, layout: Layout | None = None) -> MaskReport:
+    """원본을 작업의 사본으로 마스킹한다. 양식 규칙을 주지 않으면 승인된 양식의 규칙을 쓴다."""
+    src = _abs(src)
+    if layout is None:
+        signature = layout_signature(src)
+        layout = approved_layout(signature) if signature else None
+    dst = job.register(src)
+    report = mask_file(src, dst, job.vault, cfg, layout)
+    os.chmod(dst, 0o600)
+    job.mark_masked(src, cfg.version())
+    return report
