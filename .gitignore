@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+.env
+*.xlsx
+*.xlsm
+*.csv
+!tests/fixtures/**
+docs/design/
