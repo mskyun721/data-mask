@@ -57,3 +57,13 @@ def test_header_only_and_empty(tmp_path, vault, cfg):
     empty.write_bytes(b"")
     assert mask_csv(empty, tmp_path / "me.csv", vault, cfg).columns == {"e.csv": []}
     assert (tmp_path / "me.csv").read_bytes() == b""
+
+
+def test_known_name_in_free_text_column(tmp_path, vault, cfg):
+    src = tmp_path / "a.csv"
+    src.write_text("이름,비고\n홍길동,김철수 대리 접수\n김철수,홍길동 건 이관\n", encoding="utf-8")
+    mask_csv(src, tmp_path / "m.csv", vault, cfg)
+    assert (tmp_path / "m.csv").read_text(encoding="utf-8").splitlines()[1:] == [
+        "MASK_NAME_1,MASK_NAME_2 대리 접수", "MASK_NAME_2,MASK_NAME_1 건 이관"]
+    unmask_csv(tmp_path / "m.csv", tmp_path / "r.csv", vault)
+    assert (tmp_path / "r.csv").read_bytes() == src.read_bytes()

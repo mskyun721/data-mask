@@ -64,3 +64,59 @@ def unmask_text(text: str, vault: Vault) -> tuple[str, int, int]:
 
 def count_tokens(text: str) -> int:
     return sum(1 for _ in TOKEN_RE.finditer(text))
+
+
+class KnownIndex:
+    """대응표에 이미 있는 값(컬럼에서 가린 이름·주소 등)을 다른 글 속에서 찾기 위한 색인.
+
+    정규식으로 잡히지 않는 종류가 대상이다. 앞 두 글자로 후보를 좁혀 글 길이에 비례하는 시간에 찾는다.
+    """
+
+    def __init__(self, vault: Vault):
+        self._by_prefix: dict[str, list[tuple[str, str, str]]] = {}
+        for raw, token, kind in vault.known_values():
+            raw = raw.strip()
+            if len(raw) < 2 or (raw.isascii() and len(raw) < 4) or (raw.isdigit() and len(raw) < 6):
+                continue
+            self._by_prefix.setdefault(raw[:2], []).append((raw, token, kind))
+        for candidates in self._by_prefix.values():
+            candidates.sort(key=lambda c: -len(c[0]))
+
+    def __bool__(self) -> bool:
+        return bool(self._by_prefix)
+
+    def match_at(self, text: str, pos: int):
+        for raw, token, kind in self._by_prefix.get(text[pos:pos + 2], ()):
+            if text.startswith(raw, pos):
+                return raw, token, kind
+        return None
+
+
+def mask_known(text: str, index: KnownIndex) -> tuple[str, Counter]:
+    counts: Counter = Counter()
+    if not index or len(text) < 2:
+        return text, counts
+    protected = [m.span() for m in TOKEN_RE.finditer(text)]
+    out, pos, guard = [], 0, 0
+    while pos < len(text):
+        while guard < len(protected) and protected[guard][1] <= pos:
+            guard += 1
+        if guard < len(protected) and protected[guard][0] <= pos:
+            out.append(text[pos:protected[guard][1]])
+            pos = protected[guard][1]
+            continue
+        hit = index.match_at(text, pos)
+        if hit:
+            raw, token, kind = hit
+            ascii_word = raw.isascii() and raw[0].isalnum()
+            before_ok = not (ascii_word and pos > 0 and text[pos - 1].isascii() and text[pos - 1].isalnum())
+            end = pos + len(raw)
+            after_ok = not (ascii_word and end < len(text) and text[end].isascii() and text[end].isalnum())
+            if before_ok and after_ok:
+                out.append(token)
+                counts[kind] += 1
+                pos = end
+                continue
+        out.append(text[pos])
+        pos += 1
+    return "".join(out), counts

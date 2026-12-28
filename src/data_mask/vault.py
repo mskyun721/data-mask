@@ -107,3 +107,8 @@ class Vault:
         for token, raw in rows:
             groups.setdefault(token, []).append(raw)
         return list(groups.items())
+
+    def known_values(self) -> list[tuple[str, str, str]]:
+        """(원본 표기, 표식, 종류) 전체. 자유 서술 속 같은 값을 찾는 데 쓴다."""
+        return self.db.execute(
+            "SELECT v.raw, v.token, e.kind FROM variants v JOIN entries e ON e.token = v.token").fetchall()

@@ -41,3 +41,22 @@ def test_skip_ranges_left_alone(vault, cfg):
     text = "hong@example.com kim@example.com"
     out, _ = mask_text(text, vault, cfg, skip=[(0, 16)])
     assert out == "hong@example.com MASK_EMAIL_1"
+
+
+def test_known_values_masked_in_free_text(vault, cfg):
+    from data_mask.textmask import KnownIndex, mask_known
+    name = vault.token_for(Kind.NAME, "김철수")
+    addr = vault.token_for(Kind.ADDR, "서울시 강남구 1")
+    vault.token_for(Kind.EMAIL, "kim@example.com")
+    vault.token_for("EMPNO", 12)          # 짧은 숫자는 대상이 아님
+    index = KnownIndex(vault)
+    text, counts = mask_known(f"담당 김철수님, 서울시 강남구 1 방문. 12건, {name} 유지", index)
+    assert text == f"담당 {name}님, {addr} 방문. 12건, {name} 유지"
+    assert counts == {Kind.NAME: 1, Kind.ADDR: 1}
+
+
+def test_known_index_prefers_longest(vault, cfg):
+    from data_mask.textmask import KnownIndex, mask_known
+    short = vault.token_for(Kind.NAME, "김철")
+    long = vault.token_for(Kind.NAME, "김철수")
+    assert mask_known("김철수 김철", KnownIndex(vault))[0] == f"{long} {short}"

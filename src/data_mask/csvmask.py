@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .config import Config, Layout
 from .tabular import MaskReport, UnmaskReport, describe, mask_cell, resolve_columns, unmask_cell
-from .textmask import mask_text
+from .textmask import KnownIndex, mask_known, mask_text
 from .vault import Vault
 
 
@@ -70,6 +70,13 @@ def mask_csv(src: Path, dst: Path, vault: Vault, cfg: Config, layout: Layout | N
         else:
             out.append([mask_cell(cell, kinds[i] if i < len(kinds) else None, vault, cfg, report.counts)
                         for i, cell in enumerate(row)])
+    known = KnownIndex(vault)
+    if known:
+        for number, row in enumerate(out):
+            if number != index:
+                for i, cell in enumerate(row):
+                    row[i], found = mask_known(cell, known)
+                    report.counts.update(found)
     _dump(dst, out, encoding, delimiter, newline, trailing)
     vault.commit()
     return report
