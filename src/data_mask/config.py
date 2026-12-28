@@ -131,3 +131,9 @@ def approve_layout(sig: str, layout: Layout) -> None:
     data = _read_json(path, {})
     data[sig] = {"header_row": layout.header_row, "mask_cols": layout.mask_cols, "keep_cols": sorted(layout.keep_cols)}
     _write_private(path, data)
+
+
+def in_work_dirs(cwd: Path, cfg: Config) -> bool:
+    """세션의 현재 폴더가 등록한 작업 폴더 안인지. hook 은 그 안에서만 동작한다."""
+    cwd = Path(os.path.realpath(Path(cwd).expanduser()))
+    return any(cwd.is_relative_to(Path(os.path.realpath(Path(folder).expanduser()))) for folder in cfg.work_dirs)

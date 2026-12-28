@@ -286,7 +286,50 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("action", choices=["add", "remove"])
         sp.add_argument("value")
     p.set_defaults(func=_cmd_config)
+
+    for name, text in (("install", "hook 과 스킬 설치"), ("uninstall", "hook 과 스킬 제거"), ("doctor", "설치 상태 점검")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--settings", default=str(Path.home() / ".claude" / "settings.json"))
+        p.add_argument("--skills", default=str(Path.home() / ".claude" / "skills"))
+        p.add_argument("--yes", action="store_true")
+        p.set_defaults(func=_cmd_install)
+
+    sub.add_parser("hook", help="hook 이벤트 처리(표준 입력 JSON)").set_defaults(func=_cmd_hook)
     return parser
+
+
+def _cmd_hook(args) -> int:
+    from .hookmain import main as hook_main
+    return hook_main()
+
+
+def _cmd_install(args) -> int:
+    from .install import apply_install, apply_uninstall, doctor, plan_install
+    settings, skills = Path(args.settings), Path(args.skills)
+    if args.command == "doctor":
+        results = doctor(settings, skills)
+        for name, ok, detail in results:
+            print(f"{'OK  ' if ok else '확인'} {name}: {detail}")
+        return OK if all(ok for _, ok, _ in results) else WARN
+    try:
+        if args.command == "uninstall":
+            apply_uninstall(settings, skills)
+            print("hook 과 스킬을 제거했습니다. 데이터 폴더는 `data-mask finish --all` 로 비웁니다.")
+            return OK
+        plan = plan_install(settings, skills)
+        if not plan:
+            print("이미 설치돼 있습니다.")
+            return OK
+        print("\n".join(plan))
+        if not args.yes and input("적용할까요? [y/N] ").strip().lower() != "y":
+            print("취소했습니다.")
+            return FAIL
+        apply_install(settings, skills)
+    except ValueError as error:
+        print(f"실패: {error}", file=sys.stderr)
+        return FAIL
+    print("설치했습니다. `data-mask config work-dir add <폴더>` 로 작업 폴더를 등록하십시오.")
+    return OK
 
 
 def main(argv: list[str] | None = None) -> int:

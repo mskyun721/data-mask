@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import clipboard
 from .cli import do_unmask, format_report
-from .config import Config, Layout, approve_layout, approved_layout, home, load_config
+from .config import Config, Layout, approve_layout, approved_layout, home, in_work_dirs, load_config
 from .files import SUPPORTED, TABULAR, headers_of, layout_signature
 from .jobs import Job, mask_into_job, set_active, sweep
 from .paths import extract_paths, rewrite_command
@@ -23,11 +23,6 @@ ERROR_REASON = "data-mask: 처리 중 오류가 나서 원본 보호를 위해 �
 
 def _real(path) -> Path:
     return Path(os.path.realpath(Path(path).expanduser()))
-
-
-def in_work_dirs(cwd: Path, cfg: Config) -> bool:
-    cwd = _real(cwd)
-    return any(cwd.is_relative_to(_real(folder)) for folder in cfg.work_dirs)
 
 
 def _block_prompt(reason: str) -> dict:
