@@ -23,10 +23,10 @@ def _resolve(raw: str, cwd: Path) -> Path | None:
         return None
 
 
-def _try(text: str, start: int, end: int, cwd: Path):
+def _try(text: str, start: int, end: int, cwd: Path, bare: bool = False):
     """구간 전체, 안 되면 확장자로 끝나는 앞부분("a.xlsx를" → "a.xlsx")을 파일로 본다."""
     raw = text[start:end]
-    if "." not in raw and "/" not in raw:
+    if "." not in raw and "/" not in raw and not bare:
         return None
     path = _resolve(raw, cwd)
     if path:
@@ -39,8 +39,8 @@ def _try(text: str, start: int, end: int, cwd: Path):
     return None
 
 
-def extract_paths(text: str, cwd: Path) -> list[tuple[Path, int, int]]:
-    """실제로 있는 파일을 가리키는 경로와 글 안의 위치."""
+def extract_paths(text: str, cwd: Path, bare: bool = False) -> list[tuple[Path, int, int]]:
+    """실제로 있는 파일을 가리키는 경로와 글 안의 위치. bare 면 점·슬래시가 없는 낱말도 파일 이름으로 본다."""
     found: list[tuple[Path, int, int]] = []
     for pattern in _QUOTED:
         for match in pattern.finditer(text):
@@ -57,7 +57,7 @@ def extract_paths(text: str, cwd: Path) -> list[tuple[Path, int, int]]:
                 hit = _try(text, token.start(), tokens[j].end(), cwd)
                 if hit:
                     break
-        hit = hit or _try(text, token.start(), token.end(), cwd)
+        hit = hit or _try(text, token.start(), token.end(), cwd, bare)
         if hit:
             found.append(hit)
     result: list[tuple[Path, int, int]] = []

@@ -1,15 +1,18 @@
 """Claude Code hook 처리. 오류가 나면 통과시키지 않고 차단한다."""
 import datetime
+import glob
 import hashlib
 import os
+import re
+import shlex
 from pathlib import Path
 
 from . import clipboard
-from .cli import format_report
+from .cli import do_unmask, format_report
 from .config import Config, Layout, approve_layout, approved_layout, home, load_config
 from .files import SUPPORTED, TABULAR, headers_of, layout_signature
 from .jobs import Job, mask_into_job, set_active, sweep
-from .paths import extract_paths
+from .paths import extract_paths, rewrite_command
 from .tabular import describe, resolve_columns
 from .textmask import KnownIndex, mask_known, mask_text
 from .xlsxmask import UnsupportedFile
@@ -162,7 +165,229 @@ def on_prompt(event: dict, cfg: Config) -> dict:
     return result
 
 
-HANDLERS = {"UserPromptSubmit": on_prompt}
+READ_FIELDS = {"Read": "file_path", "Grep": "path", "Glob": "path"}
+WRITE_FIELDS = {"Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
+CONTENT_FIELDS = {"Write": "content", "Edit": "new_string", "NotebookEdit": "new_source"}
+LIST_COMMANDS = {"ls", "find", "tree", "du", "stat", "cd", "mkdir", "pwd", "file", "wc"}
+_LISTING_CALL = re.compile(r"\b(glob|rglob|listdir|scandir|iterdir|walk)\s*\(")
+_SEGMENTS = re.compile(r"&&|\|\||[;|\n]")
+
+
+def _abs(path, cwd: Path) -> Path:
+    path = Path(str(path)).expanduser()
+    return Path(os.path.abspath(path if path.is_absolute() else Path(cwd) / path))
+
+
+def _deny(reason: str) -> dict:
+    return _blocked("PreToolUse", "data-mask: " + reason)
+
+
+def _all_outputs() -> set[Path]:
+    outputs: set[Path] = set()
+    for job in Job.all():
+        outputs.update(job.outputs())
+        job.close()
+    return outputs
+
+
+def _in_job_dirs(path: Path, job: Job) -> bool:
+    return path.is_relative_to(job.work_dir) or path.is_relative_to(job.masked_dir)
+
+
+def _in_work_tree(path: Path, cfg: Config) -> bool:
+    real = _real(path)
+    return any(real.is_relative_to(_real(folder)) for folder in cfg.work_dirs)
+
+
+def _classify(path: Path, job: Job, cfg: Config, write: bool):
+    """경로 하나에 대한 판정: ("allow", None) | ("rewrite", 사본 경로) | ("deny", 사유)."""
+    base = Path(os.path.abspath(home()))
+    if path == base or path.is_relative_to(base):
+        if path.is_relative_to(job.work_dir):
+            return "allow", None
+        if path.is_relative_to(job.masked_dir):
+            if write:
+                return "deny", f"사본은 읽기 전용입니다. 결과는 {job.work_dir} 에 새 파일로 저장하십시오."
+            return "allow", None
+        return "deny", "data-mask 내부 폴더는 이 작업의 사본·작업 공간 외에는 접근할 수 없습니다."
+    if path in _all_outputs():
+        return "deny", "복원된 결과 파일은 실제 값이 들어 있어 열 수 없습니다. 사용자가 직접 확인합니다."
+    if job.masked_for(path):
+        if write:
+            return "deny", f"원본은 수정하지 않습니다. 결과는 {job.work_dir} 에 저장하십시오."
+        if job.needs_refresh(path, cfg.version()):
+            mask_into_job(job, path, cfg)
+        return "rewrite", job.masked_for(path)
+    if not path.is_file():
+        return "allow", None
+    suffix = path.suffix.lower()
+    if suffix in SUPPORTED:
+        if write:
+            return "deny", f"기존 데이터 파일은 수정하지 않습니다. 결과는 {job.work_dir} 에 저장하십시오."
+        if suffix in TABULAR and approved_layout(layout_signature(path)) is None:
+            return "deny", (f"{path.name} 은 처음 보는 양식입니다. 사용자가 이 파일 경로를 프롬프트에 직접 적어 "
+                            "가릴 컬럼을 확인해야 합니다.")
+        mask_into_job(job, path, cfg)
+        return "rewrite", job.masked_for(path)
+    if _in_work_tree(path, cfg) and suffix not in cfg.passthrough_exts:
+        return "deny", f"{path.name}: 마스킹을 지원하지 않는 형식이라 열 수 없습니다."
+    return "allow", None
+
+
+def _home_reference_denied(command: str, job: Job) -> bool:
+    """명령이 data-mask 내부 폴더를 가리키는데 이 작업의 사본·작업 공간이 아니면 True."""
+    base = str(Path(os.path.abspath(home())))
+    forms = {base, "~/.data-mask", "$HOME/.data-mask", "${HOME}/.data-mask"}
+    user_home = str(Path.home())
+    if base.startswith(user_home + os.sep):
+        forms.add("~" + base[len(user_home):])
+    allowed = (str(job.work_dir), str(job.masked_dir))
+    for form in forms:
+        for match in re.finditer(re.escape(form), command):
+            target = base + command[match.end():]
+            if not target.startswith(allowed):
+                return True
+    return False
+
+
+def _folder_level_denied(command: str, cwd: Path, job: Job, cfg: Config) -> bool:
+    """작업 폴더를 통째로(폴더 경로, 와일드카드, 목록 함수) 읽는 명령이면 True. 이름 나열은 허용한다."""
+    if _LISTING_CALL.search(command) and str(job.masked_dir) not in command and str(job.work_dir) not in command:
+        return True
+    for segment in _SEGMENTS.split(command):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            words = segment.split()
+        while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+            words.pop(0)
+        if not words:
+            continue
+        risky = False
+        for word in words[1:]:
+            if any(ch in word for ch in "*?["):
+                pattern = str(_abs(word, cwd))
+                hits = [Path(h) for h in glob.glob(pattern)[:200]]
+                if any(_in_work_tree(h, cfg) and not _in_job_dirs(h, job) for h in hits):
+                    risky = True
+            else:
+                target = _abs(word, cwd)
+                if target.is_dir() and not _in_job_dirs(target, job) and (
+                        _in_work_tree(target, cfg)
+                        or any(_real(folder).is_relative_to(_real(target)) for folder in cfg.work_dirs)):
+                    risky = True
+        if risky and (os.path.basename(words[0]) not in LIST_COMMANDS or "-exec" in words or "xargs" in command):
+            return True
+    return False
+
+
+def _bash(command: str, tool_input: dict, cwd: Path, job: Job, cfg: Config) -> dict:
+    if re.search(r"\bdata-mask\s+dict\s+list\b", command):
+        return _deny("등록 낱말 목록은 사용자가 터미널에서 직접 확인합니다.")
+    if _home_reference_denied(command, job):
+        return _deny("data-mask 내부 폴더는 이 작업의 사본·작업 공간 외에는 접근할 수 없습니다.")
+    base = Path(os.path.abspath(home()))
+    mapping: dict[Path, Path] = {}
+    for path, _, _ in extract_paths(command, cwd, bare=True):
+        if path.is_relative_to(base):
+            continue
+        verdict, value = _classify(path, job, cfg, write=False)
+        if verdict == "deny":
+            return _deny(value)
+        if verdict == "rewrite":
+            mapping[path] = value
+    if _folder_level_denied(command, cwd, job, cfg):
+        return _deny("작업 폴더를 통째로 읽는 명령은 쓸 수 없습니다. `ls` 로 이름을 확인한 뒤 파일을 하나씩 지정하거나 "
+                     f"사본 폴더 {job.masked_dir} 를 대상으로 하십시오.")
+    if not mapping:
+        return {}
+    updated = dict(tool_input)
+    updated["command"] = rewrite_command(command, mapping, cwd)
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}
+
+
+def on_pre_tool(event: dict, cfg: Config) -> dict:
+    tool = event.get("tool_name")
+    tool_input = event.get("tool_input") or {}
+    cwd = Path(event.get("cwd") or ".")
+    if tool != "Bash" and tool not in READ_FIELDS and tool not in WRITE_FIELDS:
+        return {}
+    job = Job.open(event.get("session_id") or "default")
+    if tool == "Bash":
+        command = tool_input.get("command")
+        return _bash(command, tool_input, cwd, job, cfg) if isinstance(command, str) else {}
+
+    write = tool in WRITE_FIELDS
+    field = (WRITE_FIELDS if write else READ_FIELDS)[tool]
+    value = tool_input.get(field)
+    updated = dict(tool_input)
+    if tool == "Grep":
+        root = _abs(value, cwd) if isinstance(value, str) and value else _abs(cwd, cwd)
+        if root.is_dir() and not _in_job_dirs(root, job) and (
+                _in_work_tree(root, cfg) or any(_real(f).is_relative_to(_real(root)) for f in cfg.work_dirs)):
+            return _deny(f"작업 폴더 전체 검색은 쓸 수 없습니다. 사본 폴더 {job.masked_dir} 를 대상으로 하십시오.")
+    if isinstance(value, str) and value:
+        verdict, result = _classify(_abs(value, cwd), job, cfg, write)
+        if verdict == "deny":
+            return _deny(result)
+        if verdict == "rewrite":
+            updated[field] = str(result)
+    content_field = CONTENT_FIELDS.get(tool)
+    if content_field and isinstance(tool_input.get(content_field), str) and job.originals():
+        updated[content_field] = rewrite_command(tool_input[content_field], job.mapping(), cwd)
+    if updated == tool_input:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}
+
+
+def _restore_pending(job: Job, cwd: Path) -> tuple[list[str], bool]:
+    """작업 공간의 결과 파일을 복원한다. (사용자에게 보일 줄, 전부 성공했는지)"""
+    lines, ok = [], True
+    for path in job.pending_results():
+        try:
+            result = do_unmask(path, job, cwd=cwd)
+        except Exception:
+            lines.append(f"복원 실패: {path}")
+            ok = False
+            continue
+        lines.append(f"복원 {result.restored}건 → {result.dst}")
+        if result.unknown or result.remaining:
+            lines.append(f"  경고: 대응표에 없는 표식 {result.unknown}건, 남은 표식 {result.remaining}건")
+    return lines, ok
+
+
+def on_stop(event: dict, cfg: Config) -> dict:
+    job = Job.find(event.get("session_id") or "default")
+    if job is None:
+        return {}
+    lines, _ = _restore_pending(job, Path(event.get("cwd") or "."))
+    return {"systemMessage": "data-mask\n" + "\n".join(lines)} if lines else {}
+
+
+def on_session_end(event: dict, cfg: Config) -> dict:
+    job = Job.find(event.get("session_id") or "default")
+    if job is None:
+        return {}
+    _, ok = _restore_pending(job, Path(event.get("cwd") or "."))
+    if ok:
+        job.delete()
+    return {}
+
+
+def on_session_start(event: dict, cfg: Config) -> dict:
+    current = event.get("session_id")
+    sweep(datetime.datetime.now(), keep=current)
+    lines = []
+    for job in Job.all():
+        if job.id != current and job.pending_results():
+            lines.append(f"복원 대기 작업 {job.id}: {job.root} (`data-mask unmask <파일>` 또는 "
+                         f"`data-mask finish --job {job.id}`)")
+        job.close()
+    return {"systemMessage": "data-mask\n" + "\n".join(lines)} if lines else {}
+
+
+HANDLERS = {"UserPromptSubmit": on_prompt, "PreToolUse": on_pre_tool, "Stop": on_stop,
+            "SessionStart": on_session_start, "SessionEnd": on_session_end}
 
 
 def run(event: dict) -> dict:
