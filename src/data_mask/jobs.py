@@ -89,10 +89,11 @@ class Job:
         if existing:
             return existing
         used = {row[0] for row in self.db.execute("SELECT masked FROM files")}
-        candidate = self.masked_dir / original.name
+        safe = re.sub(r"[^\w.\-]", "_", original.name)  # 셸에서 인용 없이 쓸 수 있는 이름
+        candidate = self.masked_dir / safe
         number = 2
         while str(candidate) in used:
-            candidate = self.masked_dir / f"{original.stem}-{number}{original.suffix}"
+            candidate = self.masked_dir / f"{Path(safe).stem}-{number}{original.suffix}"
             number += 1
         self.db.execute("INSERT INTO files VALUES (?,?,NULL,NULL)", (str(original), str(candidate)))
         self.db.commit()
@@ -172,11 +173,11 @@ def job_for_file(path: Path) -> Job | None:
     return active_job()
 
 
-def sweep(now: datetime.datetime, max_age_hours: int = 24) -> list[str]:
+def sweep(now: datetime.datetime, max_age_hours: int = 24, keep: str | None = None) -> list[str]:
     """만든 지 오래된 작업은 복원 대기 파일이 있어도 지운다."""
     removed = []
     for job in Job.all():
-        if now - job.created > datetime.timedelta(hours=max_age_hours):
+        if job.id != keep and now - job.created > datetime.timedelta(hours=max_age_hours):
             job.delete()
             removed.append(job.id)
         else:

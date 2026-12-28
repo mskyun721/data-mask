@@ -32,3 +32,24 @@ def make_workbook(path, sheets):
             ws.append(row)
     wb.save(path)
     return path
+
+
+@pytest.fixture
+def work(home, tmp_path):
+    """작업 폴더로 등록된 디렉터리."""
+    from data_mask.config import load_config, save_config
+    folder = tmp_path / "work"
+    folder.mkdir()
+    cfg = load_config()
+    cfg.work_dirs = [folder]
+    save_config(cfg)
+    return folder
+
+
+@pytest.fixture
+def fake_clipboard(monkeypatch):
+    from data_mask import clipboard
+    box = {"text": None}
+    monkeypatch.setattr(clipboard, "read", lambda: box["text"])
+    monkeypatch.setattr(clipboard, "write", lambda text: box.__setitem__("text", text))
+    return box
